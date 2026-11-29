@@ -4159,7 +4159,7 @@ def suggest():
     # read back, not recomputed, so it neither moves nor costs anything.
     dl = _find_list(day, only) if only is not None else None
     if dl is not None and dl.hint_at and dl.hint:
-        return jsonify(**dict(dl.hint, stamped=True,
+        return jsonify(**dict(_fleet_scoped_hint(dl.hint, day, only), stamped=True,
                               stamped_at=_local(dl.hint_at).strftime("%Y-%m-%d %H:%M"),
                               stamped_by=dl.hint_by or ""))
     # A day before yesterday with no stamp (declared before stamping began,
@@ -4170,6 +4170,18 @@ def suggest():
         return jsonify(date=day, rows=[], trucks=0, seen=0, unseen=0,
                        subcontractor_id=only, stamped=False, too_old=True)
     return jsonify(**dict(_gps_view(day, only), stamped=False))
+
+
+def _fleet_scoped_hint(view, day, only):
+    """A stamped GPS hint, cut to the trucks active in the company's fleet on
+    the day (29/11/2026) - hints stamped before the fix still carry trucks other
+    companies own or that left the fleet. The stamp itself is not rewritten."""
+    if not only or day < FLEET_RULE_FROM or not isinstance(view, dict):
+        return view
+    ok = _fleet_active_keys(only, day)
+    rows = [r for r in (view.get("rows") or []) if engine.norm_plate(r.get("plate") or "") in ok]
+    seen = sum(1 for r in rows if r.get("seen_at"))
+    return dict(view, rows=rows, trucks=len(rows), seen=seen, unseen=len(rows) - seen)
 
 
 def _stamp_hint(dl, day, sub_id):
@@ -4392,6 +4404,13 @@ def _gps_view(day, only):
         # page on Bac Nam's 54 trucks.
         from .fleet_scope import company_keys
         keys = company_keys(only)
+        # From the fleet rule on (29/11/2026): only the trucks active in the
+        # company's fleet on the day. company_keys() also holds every plate its
+        # sheets EVER declared - Bac Nam's 29/11 sheet named 31 Bao Binh trucks,
+        # all denied, and they then stood on Bac Nam's page for every later day
+        # (84 rows against a fleet of 50).
+        if day >= FLEET_RULE_FROM:
+            keys = keys & _fleet_active_keys(only, day)
         trucks = [t for t in trucks if engine.norm_plate(t.plate) in keys]
 
     out = []

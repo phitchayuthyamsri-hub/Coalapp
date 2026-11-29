@@ -210,6 +210,44 @@ with open(os.path.join(HERE, "..", "app", "templates", "shift_board.html"), enco
     board = f.read()
 check("...and the supervisor's page", "fleetDeniedPopup(r.data && r.data.fleet_denied)" in board, True)
 
+print("\nthe company's page offers only its active fleet (29/11/2026)")
+# Bac Nam's 29/11 sheet named 31 Bao Binh trucks; all were denied, yet they stood
+# on Bac Nam's page for 30/11 and after (84 rows against a fleet of 50).
+with app.app_context():
+    other = Subcontractor.query.filter_by(name="Bao Binh").first() or Subcontractor(name="Bao Binh")
+    db.session.add(other)
+    db.session.flush()
+    db.session.add(Truck(plate="37H09305", status="online", subcontractor_id=other.id))
+    db.session.commit()
+    OTHER_ID = other.id
+r = sub_c.post("/api/shift/list", json={"date": DAY, "subcontractor_id": SID, "shift": "AM", "rows": [T("37H09305", "13:00")]})
+check("another company's truck declared on this sheet is denied", "37H09305" in ((r.get_json() or {}).get("fleet_denied") or []), True)
+with app.app_context():
+    t = Truck.query.filter_by(plate="20C10615").first()
+    t.eff_to = None                                   # back in the fleet for the next day
+    db.session.commit()
+j = sub_c.get("/api/shift/suggest?date=%s&subcontractor_id=%d" % (NEXT, SID)).get_json() or {}
+plates = sorted(x["plate"] for x in j.get("rows") or [])
+check("next day: only the company's active trucks are offered", plates, ["20C10615", "20H01498", "20H01499"])
+check("...the totals agree with the rows", j.get("trucks"), len(plates))
+with app.app_context():
+    dl = DailyList(list_date=NEXT, subcontractor_id=SID, state="draft")
+    dl.hint_at, dl.hint_by = datetime.utcnow(), "old stamp"
+    dl.hint = {"date": NEXT, "subcontractor_id": SID, "trucks": 4, "seen": 0, "unseen": 4, "rows": [
+        {"plate": p, "seen_at": None} for p in ("20H01498", "37H09305", "20H09999", "20C10615")]}
+    db.session.add(dl)
+    db.session.commit()
+j = sub_c.get("/api/shift/suggest?date=%s&subcontractor_id=%d" % (NEXT, SID)).get_json() or {}
+check("a hint stamped before the fix is read back through the fleet",
+      (sorted(x["plate"] for x in j.get("rows") or []), j.get("trucks"), j.get("stamped")),
+      (["20C10615", "20H01498"], 2, True))
+with app.app_context():
+    sr.FLEET_RULE_FROM = "2099-01-01"
+    with app.test_request_context():
+        old = sr._fleet_scoped_hint({"rows": [{"plate": "37H09305"}]}, NEXT, SID)
+    sr.FLEET_RULE_FROM = "2000-01-01"
+check("days before the fleet rule keep the old hint", [x["plate"] for x in old["rows"]], ["37H09305"])
+
 print()
 print("ALL PASS" if not FAIL else "%d FAILED" % FAIL)
 sys.exit(1 if FAIL else 0)
