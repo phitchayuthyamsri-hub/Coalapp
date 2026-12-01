@@ -4802,6 +4802,18 @@ def save_list():
     if _asked_all(d):
         return _one_company_only()
     sub_id = _req_sub_id(d)
+    # The supervisor board says which company + day its table was drawn for
+    # (01/12/2026). If that is not the sheet being saved, the table on screen
+    # belongs to another sheet - saving it would replace this one's rows.
+    drawn = d.get("drawn")
+    if isinstance(drawn, dict) and (
+            str(drawn.get("date") or "") != day
+            or str(drawn.get("sub") or "") != str(d.get("subcontractor_id") or "")):
+        _refused("Board save for %s refused: the table on screen was for %s, company %s"
+                 % (_dmy(day), drawn.get("date"), drawn.get("sub")))
+        return jsonify(error="The table on screen is not this company's list for this day. "
+                             "Nothing was saved - reload the page and try again.",
+                       code="stale_board"), 409
     dl = _find_list(day, sub_id)
     state = dl.state if dl else "none"
     # AM / PM days (21/11/2026): the company's page saves one shift at a time,

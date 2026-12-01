@@ -299,6 +299,14 @@ if (location.search.indexOf('embed=1') >= 0) document.body.classList.add('embed'
 const $ = s => document.querySelector(s);
 let TV = null, CAN = {edit:false, edit_time:false};
 let LIST = null, ROLE = 'monitor', DIRTY = false;
+// Which load is current, and which company + day the table on screen was drawn
+// for (01/12/2026). Replies can come back out of order - a slow GPS reply for
+// the day you just left used to land last and redraw that company's trucks
+// under the new company and day; a Save then wrote them onto the wrong sheet
+// (Bao Binh's 22 trucks replaced Bac Nam's 50 PM rows). A stale reply is now
+// dropped, and Save refuses unless the table is the one for the company + day
+// picked above.
+let LOADSEQ = 0, DRAWN = null;
 let SUBS = [], SUBID = '';
 
 // Any edit marks the form dirty so the state is visible rather than implied.
@@ -967,6 +975,9 @@ function companiesOnDay(day){
 
 let GPSAT = {};
 async function loadList(){
+  const seq = ++LOADSEQ;
+  const want = {date: $('#day').value, sub: String(SUBID)};
+  DRAWN = null;                     // nothing on screen may be saved until this lands
   // The GPS answer comes WITH the list: drawn together, so a late GPS reply can
   // never redraw the table over a reason somebody is typing.
   const [list, gps] = await Promise.all([
@@ -975,6 +986,9 @@ async function loadList(){
     // manager sees this same one. Not re-pulled on every open (22/09/2026).
     jget('/api/shift/gps?date=' + $('#day').value).catch(() => ({rows: []}))
   ]);
+  // A newer load started while this one was waiting: its company or day is
+  // the one on screen now, so this answer is thrown away.
+  if (seq !== LOADSEQ) return;
   LIST = list;
   GPSAT = gps || {};
   attachGps(LIST, gps);
@@ -1079,6 +1093,7 @@ async function loadList(){
   $('#listBody').insertAdjacentHTML('beforeend',
     '<div class="empty" id="counts" style="margin-top:6px"></div>');
   DIRTY = false; paintDirty();
+  DRAWN = want;
   wireBulk();
   // Show only what this person can actually do right now. Greyed-out buttons for
   // someone else's job are just noise - a supervisor never needs to see Confirm.
@@ -1185,8 +1200,17 @@ function fleetDeniedPopup(plates){
     + 'vui lòng gửi danh sách xe cập nhật cho Logistics Asia trước.');
 }
 
+function drawnIsPicked(){
+  return !!DRAWN && DRAWN.date === $('#day').value && DRAWN.sub === String(SUBID);
+}
 async function save(quiet){
-  const r = await jpost('/api/shift/list', {date:$('#day').value, subcontractor_id:SUBID, rows:collectRows()});
+  if (!drawnIsPicked()){
+    say('The list is still loading - wait until it shows, then save again. '
+      + 'Nothing was saved.', true);
+    return false;
+  }
+  const r = await jpost('/api/shift/list', {date:$('#day').value, subcontractor_id:SUBID,
+                                            drawn: DRAWN, rows:collectRows()});
   if (!r.ok){ say(r.data.error || 'Save failed', true); return false; }
   fleetDeniedPopup(r.data && r.data.fleet_denied);
   DIRTY = false;
