@@ -374,6 +374,9 @@ async function loadSubs(){
     + (s.committed ? ' — ' + s.committed + ' committed' : '') + '</option>').join('');
   // A subcontractor login is pinned to its own company and cannot switch.
   if (j.role === 'subcontractor' && j.mine){ SUBID = String(j.mine); sel.disabled = true; }
+  // Everyone who can read the whole day opens on it (user 2026-12-02); pick a
+  // company from the box to upload, submit or confirm.
+  if (!SUBID && canSeeAll) SUBID = 'all';
   // Opening on an arbitrary company shows an empty page on a day that is not
   // empty. Prefer one that has a sheet on the day being shown.
   if (!SUBID && SUBS.length){
