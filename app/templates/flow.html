@@ -95,6 +95,23 @@
   .noload b{display:block;text-transform:uppercase;letter-spacing:.5px;font-size:12px;
        color:#dbe4ff;margin-bottom:2px}
   .now b{text-transform:uppercase;letter-spacing:.4px;font-size:11px}
+  /* AM / PM days (03/12/2026): each shift has its own chain and timetable,
+     drawn as two lanes side by side - AM first, then PM. One under the other
+     on a narrow screen. */
+  main.wide{max-width:1640px}
+  .lanes{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:4px}
+  @media (max-width:900px){.lanes{grid-template-columns:1fr}}
+  .lane{border:1px solid var(--line);border-radius:10px;padding:10px 8px 12px;
+        background:#0e1626;min-width:0}
+  .lane .step{min-width:0;padding:0 3px}
+  .lane .note{max-width:100%}
+  .lane-h{display:flex;align-items:baseline;gap:8px;font-size:12px;color:var(--mut);
+          margin:0 4px 2px}
+  .lane-h b{font-size:11px;letter-spacing:.5px;padding:1px 8px;border-radius:999px;
+          background:#16233a;border:1px solid var(--line)}
+  .lane-h b.am{color:#fcd34d}
+  .lane-h b.pm{color:#a5b4fc}
+  .lane.missed{border-color:#6b2226}
   .msg{color:var(--mut);font-size:12px}
 </style>
 <script src="/static/datefmt.js?v={{ asset_v('datefmt.js') }}"></script>
@@ -164,7 +181,8 @@ function draw(d){
   const tally = miss.length
     ? '<div class="card tally bad"><b>Missed in the last ' + esc(d.back) + ' days: '
       + miss.length + '</b><span>' + miss.map(m => dmy(m.date)
-        + (m.company ? ' ' + esc(m.company) : '')).join(' &middot; ')
+        + (m.company ? ' ' + esc(m.company) : '')
+        + (m.shift ? ' ' + esc(m.shift) : '')).join(' &middot; ')
       + ' &mdash; no sheet declared, so no plan for the day.</span></div>'
     : '<div class="card tally good"><b>No missed days</b><span>in the last '
       + esc(d.back) + ' days every run day had a sheet declared.</span></div>';
@@ -174,34 +192,16 @@ function draw(d){
       + (day.today ? '<span class="chip">today</span>' : '')
       + (dayMissed ? '<span class="chip miss">missed</span>' : '');
     const cos = day.companies.map(c => {
-      if (c.missed){
+      if (c.shifts){
         return (c.company ? '<div class="co">' + esc(c.company) + '</div>' : '')
-          + '<div class="steps">' + c.stages.map(stepHtml).join('') + '</div>'
-          + '<div class="now miss"><b>Missed</b> &mdash; ' + esc(c.now.note)
-          + (c.now.window ? ' &middot; the sheet was due ' + esc(c.now.window) : '')
-          + '.</div>';
+          + '<div class="lanes">' + c.shifts.map(x =>
+            '<div class="lane' + (x.missed ? ' missed' : '') + '"><div class="lane-h">'
+            + '<b class="' + x.shift.toLowerCase() + '">' + esc(x.shift) + '</b>'
+            + esc(SHIFT_HRS[x.shift] || '') + '</div>'
+            + laneHtml(x, day) + '</div>').join('') + '</div>';
       }
-      const done = !c.now.who;
-      // A day with no coal load never reads "Complete": the banner above the
-      // chain has already said what the day was, and nobody ran it.
-      const now = done
-        ? (c.no_load ? ''
-           : '<div class="now ok"><b>Complete</b> &mdash; ' + esc(c.now.note) + '</div>')
-        : c.now.closed
-        ? '<div class="now miss"><b>Closed at: ' + esc(c.now.who) + '</b> &mdash; '
-          + esc(c.now.note) + ' &middot; the day was not approved, so it is not monitored.</div>'
-        : '<div class="now"><b>Pending at: ' + esc(c.now.who) + '</b> &mdash; '
-          + esc(c.now.note)
-          + (c.now.overdue ? ' &middot; <b style="color:var(--bad)">its window ('
-              + esc(c.now.window) + ') has passed</b>' : '') + '</div>';
-      const noload = c.no_load
-        ? '<div class="noload"><b>No coal load on ' + dmy(day.date) + '</b>'
-          + esc(c.no_load_note) + '.</div>'
-        : '';
       return (c.company ? '<div class="co">' + esc(c.company) + '</div>' : '')
-        + noload
-        + '<div class="steps' + (c.no_load ? ' noload' : '') + '">'
-        + c.stages.map(stepHtml).join('') + '</div>' + now;
+        + laneHtml(c, day);
     }).join('');
     return '<div class="card' + (dayMissed ? ' missed' : '') + '"><div class="day"><h2>'
       + dmy(day.date) + '</h2>'
@@ -209,9 +209,44 @@ function draw(d){
   }).join('');
 }
 
+const SHIFT_HRS = {AM: '06:00–18:00', PM: '18:00–06:00 next morning'};
+
+// One chain: a company's day, or one shift of it.
+function laneHtml(c, day){
+  if (c.missed){
+    return '<div class="steps">' + c.stages.map(stepHtml).join('') + '</div>'
+      + '<div class="now miss"><b>Missed</b> &mdash; ' + esc(c.now.note)
+      + (c.now.window ? ' &middot; the sheet was due ' + esc(c.now.window) : '')
+      + '.</div>';
+  }
+  const done = !c.now.who;
+  // A day with no coal load never reads "Complete": the banner above the
+  // chain has already said what the day was, and nobody ran it.
+  const now = done
+    ? (c.no_load ? ''
+       : '<div class="now ok"><b>Complete</b> &mdash; ' + esc(c.now.note) + '</div>')
+    : c.now.closed
+    ? '<div class="now miss"><b>Closed at: ' + esc(c.now.who) + '</b> &mdash; '
+      + esc(c.now.note) + ' &middot; the day was not approved, so it is not monitored.</div>'
+    : '<div class="now"><b>Pending at: ' + esc(c.now.who) + '</b> &mdash; '
+      + esc(c.now.note)
+      + (c.now.overdue ? ' &middot; <b style="color:var(--bad)">its window ('
+          + esc(c.now.window) + ') has passed</b>' : '') + '</div>';
+  const noload = c.no_load
+    ? '<div class="noload"><b>No coal load on ' + dmy(day.date) + (c.shift ? ' ' + c.shift : '') + '</b>'
+      + esc(c.no_load_note) + '.</div>'
+    : '';
+  return noload
+    + '<div class="steps' + (c.no_load ? ' noload' : '') + '">'
+    + c.stages.map(stepHtml).join('') + '</div>' + now;
+}
+
 async function load(){
   try {
-    draw(await jget('/api/shift/flow'));
+    const d = await jget('/api/shift/flow');
+    $('#body').classList.toggle('wide',
+      (d.days || []).some(x => (x.companies || []).some(c => c.shifts)));
+    draw(d);
     $('#stamp').textContent = 'read ' + new Date().toTimeString().slice(0, 8);
   } catch (e) {
     $('#body').innerHTML = '<div class="card msg">Could not load.</div>';

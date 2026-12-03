@@ -529,6 +529,21 @@ class DailyListRow(db.Model):
     declared_at = db.Column(db.DateTime)
 
 
+class ListStep(db.Model):
+    """When the supervisor sent, and the manager approved, one SHIFT of a
+    day's sheet (03/12/2026). The sheet keeps one submitted_at / confirmed_at
+    for the whole day, so once the PM file went through, the AM file's times
+    were gone - and the Process page shows AM and PM as two chains. A new
+    table, so nothing about the existing rows has to be migrated."""
+    id = db.Column(db.Integer, primary_key=True)
+    list_id = db.Column(db.Integer, index=True, nullable=False)
+    shift = db.Column(db.String(2), default="")
+    step = db.Column(db.String(10), nullable=False)      # submit | approve
+    at = db.Column(db.DateTime, default=datetime.utcnow)  # UTC
+    by = db.Column(db.String(80), default="")
+    n = db.Column(db.Integer, default=0)                  # rows it moved
+
+
 class MonitorRemark(db.Model):
     """The monitor team's own note on one truck for one day.
 

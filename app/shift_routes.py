@@ -18,7 +18,7 @@ from .models import (db, Anchor, GpsPing, Truck, Shift, ShiftCheck, User,
                      MonitorRemark, ActivityEvent,
                      DailyList, DailyListRow, Subcontractor, FleetCommitment,
                      PlanSetting, RouteLeg, PlanSnapshot, Notice,
-                     MineArrival, GpsSnapshot, KVStore)
+                     MineArrival, GpsSnapshot, KVStore, ListStep)
 from . import readiness_import
 from . import geofence
 from . import actuals
@@ -5054,7 +5054,137 @@ def _declared_stamp(day, sub_id):
     return _local(mine[-1].ts), mine[-1].username or "", _local(mine[0].ts)
 
 
-def _flow_entry(day, dl, subs, sub_id=None, today=None):
+# ── the Process page in two lanes, AM and PM (03/12/2026) ───────────────────
+# From SHIFT_MODE_FROM each shift runs its own chain to its own timetable, so
+# the page draws one line per shift. The sheet keeps one submit / approve
+# stamp for the day, so each shift's is written to ListStep from now on.
+FLOW_SHIFT_STEP = {"declare": "company", "submit": "supervisor",
+                   "approve": "manager", "plan": "la"}
+FLOW_ORDER = ("declare", "submit", "approve", "plan")
+
+
+def _lane_of(r, day):
+    """The lane a row belongs to; a row with no file and no time is AM's."""
+    return _row_shift(r, day) or "AM"
+
+
+def _step_stamp(dl, day, rows, step, who, now):
+    """Write which shift(s) a submit / approve moved, with how many rows."""
+    if not _shift_mode(day):
+        return
+    counts = {}
+    for r in rows:
+        k = _lane_of(r, day)
+        counts[k] = counts.get(k, 0) + 1
+    for sh, n in sorted(counts.items()):
+        db.session.add(ListStep(list_id=dl.id, shift=sh, step=step, at=now, by=who, n=n))
+
+
+def _step_tag(dl, day, rows):
+    """' · PTS PM' for the activity line, so the log names company and shift."""
+    if not _shift_mode(day):
+        return ""
+    sub = db.session.get(Subcontractor, dl.subcontractor_id) if dl.subcontractor_id else None
+    lanes = sorted({_lane_of(r, day) for r in rows})
+    return " · %s %s" % ((sub.short or sub.name) if sub else "", "+".join(lanes))
+
+
+def _shift_flow_window(day, shift, key):
+    """A stage's window on the shift's own timetable: the company's 'by 14:00',
+    then each desk from the one before it to its own deadline."""
+    if key not in FLOW_SHIFT_STEP:
+        if key == "watch":
+            lo, hi = _shift_window(day, shift)
+            return {"label": "run %s–%s · %s" % (lo.strftime("%H:%M"), hi.strftime("%H:%M"),
+                                                 _dmy(day)), "ends": None}
+        return None
+    steps = {k: (off, hm) for k, _l, off, hm in SHIFT_STEPS[shift]}
+    off, hm = steps[FLOW_SHIFT_STEP[key]]
+    end = _due(day, off, hm)
+    i = FLOW_ORDER.index(key)
+    if i == 0:
+        label = "by %s · %s" % (hm, _dmy(end.strftime("%Y-%m-%d")))
+    else:
+        _poff, phm = steps[FLOW_SHIFT_STEP[FLOW_ORDER[i - 1]]]
+        label = "%s–%s · %s" % (phm, hm, _dmy(end.strftime("%Y-%m-%d")))
+    return {"label": label, "ends": end.strftime("%Y-%m-%dT%H:%M")}
+
+
+def _lane_snaps(day, sub_id, shift):
+    """(first, latest) plan issued for this shift of the day - the company's own
+    or the all-companies one. A plan issued before shifts were split counts for
+    both lanes."""
+    q = (PlanSnapshot.query.filter_by(day=day)
+         .filter(PlanSnapshot.issued_at.isnot(None))
+         .filter(db.or_(PlanSnapshot.subcontractor_id == sub_id,
+                        PlanSnapshot.subcontractor_id.is_(None)))
+         .filter(db.or_(PlanSnapshot.shift == shift, PlanSnapshot.shift.is_(None),
+                        PlanSnapshot.shift == ""))
+         .order_by(PlanSnapshot.issued_at).all())
+    return (q[0], q[-1]) if q else (None, None)
+
+
+def _lane_stamps(dl, day, shift, lanes_sent):
+    """{'submit': (local, by), 'approve': (local, by)} for one shift. From
+    ListStep when the sheet has any; for a sheet sent before those were
+    written, the day's one stamp is given to the shift it must have been:
+    before the run day it was the AM file, on the day the PM file (if the PM
+    lane sent anything)."""
+    out = {}
+    steps = ListStep.query.filter_by(list_id=dl.id).order_by(ListStep.at).all()
+    if steps:
+        for s in steps:
+            if s.shift == shift:
+                out[s.step] = (_local(s.at), s.by or "")
+        return out
+    for step, at, by in (("submit", dl.submitted_at, dl.submitted_by),
+                         ("approve", dl.confirmed_at, dl.confirmed_by)):
+        if not at:
+            continue
+        loc = _local(at)
+        guess = ("AM" if loc.strftime("%Y-%m-%d") < day
+                 else "PM" if "PM" in lanes_sent else "AM")
+        if guess == shift:
+            out[step] = (loc, by or "")
+    return out
+
+
+def _lane_declared(day, sub_id, rows):
+    """(last, by, first) for one shift's rows, from the rows' own declared_at;
+    the login is the save / upload line nearest that moment."""
+    ats = [r.declared_at for r in rows if getattr(r, "declared_at", None)]
+    if not ats:
+        return None, "", None
+    last, first = max(ats), min(ats)
+    tag = _dmy(day)
+    evs = (ActivityEvent.query
+           .filter(ActivityEvent.action.in_(("upload", "edit")),
+                   ActivityEvent.ts >= last - timedelta(minutes=5),
+                   ActivityEvent.ts <= last + timedelta(minutes=5),
+                   db.or_(ActivityEvent.detail.like("Readiness sheet for %s %%" % tag),
+                          ActivityEvent.detail.like("Saved the declaration for %s %%" % tag)))
+           .all())
+    by = ""
+    if evs:
+        own = ({u.username for u in User.query.filter_by(subcontractor_id=sub_id).all()}
+               if sub_id else set())
+        evs.sort(key=lambda e: (e.username not in own, abs((e.ts - last).total_seconds())))
+        by = evs[0].username or ""
+    return _local(last), by, _local(first)
+
+
+def _flow_lanes(day, dl, subs, sub_id=None, today=None, now_l=None):
+    """One company's shift day as two chains, AM then PM."""
+    sid = dl.subcontractor_id if dl is not None else sub_id
+    lanes = [_flow_entry(day, dl, subs, sub_id=sid, today=today, shift=sh, now_l=now_l)
+             for sh in ("AM", "PM")]
+    return {"company": subs.get(sid, "(no company)") if sid else None,
+            "sheet_state": dl.state if dl is not None else "",
+            "missed": any(x.get("missed") for x in lanes),
+            "shifts": lanes}
+
+
+def _flow_entry(day, dl, subs, sub_id=None, today=None, shift=None, now_l=None):
     """One company's day, as five stages: declare, submit, approve, plan,
     watch. Each stage is done, doing (started but unfinished), waiting (the
     chain is stuck on it), idle (not reached), none - there was nothing for
@@ -5068,21 +5198,43 @@ def _flow_entry(day, dl, subs, sub_id=None, today=None):
     no card - so the one day the chain broke was the one day nobody could
     see. A sheet that never came is not "pending" either: nothing can still
     be done about a day that has already run. `sub_id` names the company when
-    there is no sheet to read it from."""
+    there is no sheet to read it from.
+
+    `shift` (03/12/2026): only that shift's rows, on that shift's timetable -
+    one lane of the two the Process page draws on an AM / PM day. A shift
+    with no rows is a shift with no sheet, missed once the shift has begun."""
     st = {"pending": 0, "applied": 0, "approved": 0, "denied": 0}
     rows = []
+    sheet, lane_st, first_snap = dl, {}, None
     if dl is not None:
         rows = DailyListRow.query.filter_by(list_id=dl.id).all()
+        if shift:
+            sent_lanes = {_lane_of(r, day) for r in rows
+                          if (r.state or "pending") in ("applied", "approved", "denied")}
+            lane_st = _lane_stamps(dl, day, shift, sent_lanes)
+            rows = [r for r in rows if _lane_of(r, day) == shift]
         for r in rows:
             k = r.state or "pending"
             st[k] = st.get(k, 0) + 1
-    if dl is not None:
         sub_id = dl.subcontractor_id
+        if shift and not rows:
+            dl = None
+    now_local = now_l or (datetime.utcnow() + LOCAL_OFFSET)
     if today is None:
-        today = (datetime.utcnow() + LOCAL_OFFSET).strftime("%Y-%m-%d")
-    missed = dl is None and day <= today
-    gaps = _fleet_gaps(dl, sub_id) if dl is not None else []
-    snap = _issued_for(day, sub_id)
+        today = now_local.strftime("%Y-%m-%d")
+    if shift:
+        missed = dl is None and now_local >= _shift_window(day, shift)[0]
+    else:
+        missed = dl is None and day <= today
+    gaps = (_fleet_gaps(dl, sub_id) if dl is not None and shift != "PM" else [])
+    if shift:
+        first_snap, snap = _lane_snaps(day, sub_id, shift)
+        if dl is None or not st["approved"]:
+            # Nothing of theirs is in that plan: no sheet for the shift, or a
+            # sheet still on its way when the shift's plan went out.
+            first_snap = snap = None
+    else:
+        snap = _issued_for(day, sub_id)
     if missed:
         # No sheet, no truck of theirs in any plan. The week's plan covers the
         # day on paper, and the day's plan went out for the companies that did
@@ -5091,12 +5243,15 @@ def _flow_entry(day, dl, subs, sub_id=None, today=None):
         snap = None
 
     stages = []
+    sname = (shift + " ") if shift else ""
     if missed:
         stages.append({"key": "declare", "who": "Subcontractor",
-                       "state": "missed", "note": "no sheet was declared"})
+                       "state": "missed", "note": "no %ssheet was declared" % sname})
     elif dl is None:
         stages.append({"key": "declare", "who": "Subcontractor",
-                       "state": "waiting", "note": "no sheet declared for this day"})
+                       "state": "waiting",
+                       "note": ("no %s sheet declared yet" % shift) if shift
+                               else "no sheet declared for this day"})
     elif gaps:
         stages.append({"key": "declare", "who": "Subcontractor", "state": "doing",
                        "note": "%d of %d trucks updated - %d missing: %s"
@@ -5132,16 +5287,34 @@ def _flow_entry(day, dl, subs, sub_id=None, today=None):
     # approved truck(s), no plan issued yet", and went overdue at 16:30 -
     # asking for a plan that cannot exist. A day nobody can plan is not a
     # planner who has not planned it.
-    due_at_mine = sum(1 for r in rows
-                      if r.arrive_date == day and (r.arrive_hhmm or "").strip())
-    due_elsewhere = sum(1 for r in rows
-                        if (r.arrive_date or "").strip() and r.arrive_date != day
-                        and (r.arrive_hhmm or "").strip())
+    if shift:
+        # A PM truck due after midnight is still this day's PM (06:00-06:00).
+        due_at_mine = sum(1 for r in rows if (r.arrive_hhmm or "").strip()
+                          and _shift_of(day, r.arrive_date, r.arrive_hhmm))
+        due_elsewhere = sum(1 for r in rows if (r.arrive_hhmm or "").strip()
+                            and (r.arrive_date or "").strip()
+                            and not _shift_of(day, r.arrive_date, r.arrive_hhmm))
+    else:
+        due_at_mine = sum(1 for r in rows
+                          if r.arrive_date == day and (r.arrive_hhmm or "").strip())
+        due_elsewhere = sum(1 for r in rows
+                            if (r.arrive_date or "").strip() and r.arrive_date != day
+                            and (r.arrive_hhmm or "").strip())
     nothing_to_plan = bool(rows) and not due_at_mine
+    sub_by = (lane_st.get("submit", (None, ""))[1] if shift
+              else (dl.submitted_by if dl is not None else ""))
+    conf_by = (lane_st.get("approve", (None, ""))[1] if shift
+               else (dl.confirmed_by if dl is not None else ""))
+    if shift:
+        revise = bool(lane_st.get("submit") and lane_st.get("approve")
+                      and lane_st["submit"][0] == lane_st["approve"][0])
+    else:
+        revise = bool(dl is not None and dl.confirmed_by
+                      and dl.confirmed_by == dl.submitted_by)
 
     if dl is None:
         sup = {"state": "idle", "note": ""}
-    elif dl.state == "rejected":
+    elif dl.state == "rejected" and (not shift or st["pending"]):
         sup = {"state": "doing",
                "note": "rejected by the manager, back with the supervisor"
                        + ((": " + dl.reject_reason) if dl.reject_reason else "")}
@@ -5149,7 +5322,7 @@ def _flow_entry(day, dl, subs, sub_id=None, today=None):
         sup = {"state": "done",
                "note": "%d sent%s%s" % (sent,
                        (", %d held back" % st["pending"]) if st["pending"] else "",
-                       (" by " + dl.submitted_by) if dl.submitted_by else "")}
+                       (" by " + sub_by) if sub_by else "")}
     elif all_down:
         sup = {"state": "none",
                "note": "no trucks available today, %d declared down" % len(rows)}
@@ -5172,19 +5345,19 @@ def _flow_entry(day, dl, subs, sub_id=None, today=None):
     elif st["applied"]:
         man = {"state": "waiting",
                "note": "%d truck(s) awaiting approval" % st["applied"]}
-    elif dl.state == "confirmed" or st["approved"] or st["denied"]:
+    elif (dl.state == "confirmed" and not shift) or st["approved"] or st["denied"]:
         # A revise round is approved by the supervisor's own re-submit: the
         # same name on both means the manager step was passed through, not
         # acted on, and the card must not read as if a manager decided it.
-        if dl.confirmed_by and dl.confirmed_by == dl.submitted_by:
+        # (A shift lane reads it from the two stamps being one moment.)
+        if revise:
             man = {"state": "done",
                    "note": "approved with the supervisor's re-submit (revise)"}
         else:
             man = {"state": "done",
                    "note": "%d approved, %d denied%s"
                            % (st["approved"], st["denied"],
-                              (" by " + dl.confirmed_by) if dl.confirmed_by
-                              else "")}
+                              (" by " + conf_by) if conf_by else "")}
     elif all_down:
         man = {"state": "none", "note": "nothing to approve"}
     else:
@@ -5221,7 +5394,23 @@ def _flow_entry(day, dl, subs, sub_id=None, today=None):
     # When each desk actually did its part (02/10/2026): the window says when
     # it was due, this says when it happened and who did it. Local time.
     did = {}
-    if dl is not None:
+    again = None
+    if shift:
+        if dl is not None:
+            d_last, d_by, d_first = _lane_declared(day, sub_id, rows)
+            if not d_last and shift == "AM":
+                d_last, d_by, d_first = _declared_stamp(day, sub_id)
+            if d_last:
+                did["declare"] = (d_last, d_by, d_first)
+            for k in ("submit", "approve"):
+                if k in lane_st:
+                    did[k] = (lane_st[k][0], lane_st[k][1], None)
+        if first_snap is not None:
+            did["plan"] = (_local(first_snap.issued_at),
+                           getattr(first_snap, "issued_by", "") or "", None)
+            if snap.id != first_snap.id:
+                again = _local(snap.issued_at).strftime("%Y-%m-%d %H:%M")
+    elif dl is not None:
         d_last, d_by, d_first = _declared_stamp(day, sub_id)
         if d_last:
             did["declare"] = (d_last, d_by, d_first)
@@ -5229,8 +5418,7 @@ def _flow_entry(day, dl, subs, sub_id=None, today=None):
             did["submit"] = (_local(dl.submitted_at), dl.submitted_by or "", None)
         if dl.confirmed_at:
             did["approve"] = (_local(dl.confirmed_at), dl.confirmed_by or "", None)
-    again = None
-    if snap is not None and snap.issued_at:
+    if not shift and snap is not None and snap.issued_at:
         # The FIRST issue is when the planner did the job. A plan issued again
         # the next evening is a revision, and timing the desk by it made a
         # plan that went out on time read as a day late (29/09/2026).
@@ -5243,9 +5431,12 @@ def _flow_entry(day, dl, subs, sub_id=None, today=None):
         if first.id != snap.id:
             again = _local(snap.issued_at).strftime("%Y-%m-%d %H:%M")
 
-    now_local = datetime.utcnow() + LOCAL_OFFSET
     for s in stages:
-        w = _stage_window(day, s["key"])
+        w = (_shift_flow_window(day, shift, s["key"]) if shift
+             else _stage_window(day, s["key"]))
+        if w and not w.get("ends"):
+            s["window"] = w["label"]          # the shift's run hours: no deadline
+            w = None
         got = did.get(s["key"])
         if got:
             s["at"] = got[0].strftime("%Y-%m-%d %H:%M")
@@ -5269,7 +5460,7 @@ def _flow_entry(day, dl, subs, sub_id=None, today=None):
                         w["ends"], "%Y-%m-%dT%H:%M")
                 except ValueError:
                     pass
-        elif s["key"] == "watch":
+        elif s["key"] == "watch" and not shift:
             s["window"] = "run day · " + _dmy(day)
 
     now = next((s for s in stages if s["state"] in ("waiting", "doing")), None)
@@ -5279,13 +5470,13 @@ def _flow_entry(day, dl, subs, sub_id=None, today=None):
         # is not monitored. Said in red at the top, not as "complete".
         now = dict(closed, state="missed", closed=True, overdue=True)
     if missed:
-        return {"company": subs.get(sub_id) if sub_id else None,
+        return {"company": subs.get(sub_id) if sub_id else None, "shift": shift or "",
                 "sheet_state": "", "no_load": False, "no_load_note": "",
                 "missed": True, "stages": stages,
                 "now": {"who": "Subcontractor", "missed": True, "overdue": True,
                         "window": stages[0].get("window", ""),
-                        "note": "no sheet was declared for %s, so no truck was "
-                                "approved and %s" % (_dmy(day),
+                        "note": "no %ssheet was declared for %s, so no truck was "
+                                "approved and %s" % (sname, _dmy(day),
                                 "a plan was issued without one" if snap is not None
                                 else "no plan was issued")}}
 
@@ -5305,7 +5496,8 @@ def _flow_entry(day, dl, subs, sub_id=None, today=None):
 
     return {"company": (subs.get(sub_id, "(no company)") if dl is not None
                         else subs.get(sub_id) if sub_id else None),
-            "sheet_state": dl.state if dl is not None else "",
+            "shift": shift or "",
+            "sheet_state": sheet.state if sheet is not None else "",
             "no_load": bool(no_load),
             "no_load_note": no_load,
             "stages": stages,
@@ -5395,15 +5587,22 @@ def flow():
         absent = sorted((sid for sid, first in since.items()
                          if first <= day and sid not in have),
                         key=lambda sid: subs.get(sid, ""))
-        entries = ([_flow_entry(day, dl, subs, today=today) for dl in lists]
-                   + [_flow_entry(day, None, subs, sub_id=sid, today=today)
-                      for sid in absent])
+        # AM / PM days (03/12/2026): one chain per shift, side by side.
+        one = (lambda dl_, sid_=None: _flow_lanes(day, dl_, subs, sub_id=sid_, today=today,
+                                                   now_l=now_local)) \
+            if _shift_mode(day) else \
+            (lambda dl_, sid_=None: _flow_entry(day, dl_, subs, sub_id=sid_, today=today))
+        entries = ([one(dl) for dl in lists] + [one(None, sid) for sid in absent])
         if not entries:
             if day not in (today, tomorrow):
                 continue    # before anybody was on the system
-            entries = [_flow_entry(day, None, subs, sub_id=mine, today=today)]
-        missed += [{"date": day, "company": e["company"]}
-                   for e in entries if e.get("missed")]
+            entries = [one(None, mine)]
+        for e in entries:
+            if e.get("shifts"):
+                missed += [{"date": day, "company": e["company"], "shift": x["shift"]}
+                           for x in e["shifts"] if x.get("missed")]
+            elif e.get("missed"):
+                missed.append({"date": day, "company": e["company"]})
         out.append({"date": day, "today": day == today, "tomorrow": day == tomorrow,
                     "companies": entries})
     return jsonify(days=out, today=today, missed=missed, back=back)
@@ -5473,26 +5672,31 @@ def act_list(action):
             r.state = "approved" if revise else "applied"
             moved += 1
         dl.submitted_by, dl.submitted_at = who, now
+        _step_stamp(dl, day, moving, "submit", who, now)
         if revise:
             dl.confirmed_by, dl.confirmed_at = who, now
+            _step_stamp(dl, day, moving, "approve", who, now)
             dl.amend_state = ""          # the round is closed by this approval
-            _act("edit", "Revise re-submitted & approved %d truck(s) for %s"
-                 % (moved, _dmy(day)))
+            _act("edit", "Revise re-submitted & approved %d truck(s) for %s%s"
+                 % (moved, _dmy(day), _step_tag(dl, day, moving)))
         else:
-            _act("edit", "Submitted %d truck(s) for %s to the manager"
-                 % (moved, _dmy(day)))
+            _act("edit", "Submitted %d truck(s) for %s to the manager%s"
+                 % (moved, _dmy(day), _step_tag(dl, day, moving)))
         dl.reject_reason = ""
     elif action == "confirm":
         # Decide every row currently sitting with the manager: ticked is
         # approved, unticked is denied. Rows the supervisor has not sent are
         # untouched - they are not the manager's to decide yet.
-        for r in DailyListRow.query.filter_by(list_id=dl.id, state="applied").all():
+        decided = DailyListRow.query.filter_by(list_id=dl.id, state="applied").all()
+        for r in decided:
             r.state = "approved" if r.ready else "denied"
             moved += 1
         if not moved:
             return jsonify(error="Nothing is waiting for approval."), 400
         dl.confirmed_by, dl.confirmed_at = who, now
-        _act("edit", "Confirmed %d row(s) for %s" % (moved, _dmy(day)))
+        _step_stamp(dl, day, decided, "approve", who, now)
+        _act("edit", "Confirmed %d row(s) for %s%s"
+             % (moved, _dmy(day), _step_tag(dl, day, decided)))
     elif action == "reject":
         reason = (d.get("reason") or "").strip()
         if not reason:
