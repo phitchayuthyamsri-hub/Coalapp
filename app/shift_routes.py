@@ -4885,7 +4885,12 @@ def save_list():
     # On an AM / PM day a row is matched by its shift instead of its number.
     _now_rows = DailyListRow.query.filter_by(list_id=dl.id).all()
     if smode:
-        _pk = lambda x: (x.key, _row_shift(x, day) if (x.arrive_date and x.arrive_hhmm) else "")
+        # The row's own shift - the file it came in - timed or not (04/12/2026).
+        # An untimed row used to be keyed "" while the board sends its shift
+        # back ("PM"), so the two never met: the save dropped the row's state
+        # to pending and its declared time - BBC's PM sheet for 05/12 lost
+        # its 11:10 the moment the supervisor saved it.
+        _pk = lambda x: (x.key, _row_shift(x, day))
     else:
         _pk = lambda x: (x.key, _trip_no(x))
     prior = {_pk(r): (r.state or "pending") for r in _now_rows}
@@ -4903,6 +4908,8 @@ def save_list():
         # truck has been through the chain, this is another time for it. Only
         # a manager or admin can still edit a list that far along.
         k2 = (key, r.get("shift") or "") if smode else (key, trip)
+        if smode and k2 not in before and (key, "") in before:
+            k2 = (key, "")               # a row from before shifts were written
         st = prior.get(k2) or ((not smode) and prior.get((key, 1))) or "pending"
         row, _runs = _declared_row(r, dl.id, st, before.get(k2))
         row.trip = trip
