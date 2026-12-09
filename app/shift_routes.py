@@ -3267,11 +3267,12 @@ def revision_export():
     if data is None:
         return jsonify(error="There is no revised plan for %s%s to export."
                              % (_dmy(day), (" " + sh) if sh else "")), 404
+    sub = db.session.get(Subcontractor, only) if only else None
+    fname = _plan_file_name(day, sh, (sub.short or sub.name) if sub else None)
     return Response(data,
                     mimetype="application/vnd.openxmlformats-officedocument."
                              "spreadsheetml.sheet",
-                    headers={"Content-Disposition":
-                             'attachment; filename="revision_%s.xlsx"' % day})
+                    headers={"Content-Disposition": 'attachment; filename="%s"' % fname})
 
 
 def _revision_workbook(day, only, by, shift=None):
@@ -3953,6 +3954,18 @@ DRAFT_SIGNATURE = ("Phitchayuth Yamsri", "Process Analyst and Development",
                    "Logistics Asia ( LA )")
 
 
+def _plan_file_name(day, shift=None, company=None):
+    """The plan workbook's file name, as the team saves it by hand (09/12/2026):
+    'AM Shift (0600-1800) Plan load_2026-12-09.xlsx'. The hours come from the
+    shift itself, so PM reads (1800-0600). A day before shifts, or no shift
+    picked: the older 'Plan Load_2026-12-09.xlsx'. A one-company file names it last."""
+    co = ("_" + company.replace(" ", "")) if company else ""
+    if shift in SHIFT_HOURS:
+        a, b = SHIFT_HOURS[shift]
+        return "%s Shift (%02d00-%02d00) Plan load_%s%s.xlsx" % (shift, a, b % 24, day, co)
+    return "Plan Load_%s%s.xlsx" % (day, co)
+
+
 def _draft_mail_parts(day, company=None, shift=None):
     """Subject, file name, text and html of the draft - the team's own email,
     word for word: 'Coal loading Plan ... as of 10 Nov 2026' with the Revision
@@ -3962,8 +3975,7 @@ def _draft_mail_parts(day, company=None, shift=None):
     tag = ((" %s shift" % shift) if shift else "") + tag
     subject = ("Coal loading Plan Mine-ChanMay / Mine-A Ngo / A Ngo-ChanMay as of %s%s"
                % (dd.strftime("%d %b %Y"), tag))
-    fname = "Plan Load_%s%s%s.xlsx" % (day, ("_" + shift) if shift else "",
-                                       ("_" + company.replace(" ", "")) if company else "")
+    fname = _plan_file_name(day, shift, company)
     line = "Please see coal plan loading as of %s, thank you." % dd.strftime("%d %B %Y")
     text = "Dear all,\n\n    %s\n\nBest Regards,\n%s\n" % (line, "\n".join(DRAFT_SIGNATURE))
     html = ('<div style="font-family:Calibri,Arial,sans-serif;font-size:11pt">'

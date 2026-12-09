@@ -1416,8 +1416,9 @@ async function doIssue(){
   if (!confirm('Issue the revised plan for ' + day + (sh ? ' - ' + sh + ' shift' : '') + '?\n\n'
       + 'The monitoring team and the mine team will be told, and the figures as '
       + 'they stand now are recorded with it.\n\n'
-      + 'A draft email with the Excel file (Plan Load_' + day + (sh ? '_' + sh : '')
-      + '.xlsx) is sent to you to review.')) return;
+      + 'A draft email with the Excel file ('
+      + (sh ? sh + ' Shift (' + (sh === 'AM' ? '0600-1800' : '1800-0600') + ') Plan load_' : 'Plan Load_')
+      + day + '.xlsx) is sent to you to review.')) return;
   b.disabled = true;
   m.textContent = 'Issuing...'; m.className = 'msg';
   const send = (reissue) => fetch('/api/shift/revision/issue', {method: 'POST',
@@ -1467,7 +1468,10 @@ $('#rXls').onclick = async () => {
   }
   const a = document.createElement('a');
   a.href = URL.createObjectURL(await r.blob());
-  a.download = 'revision_' + d + ($('#shSel').value ? '_' + $('#shSel').value : '') + '.xlsx';
+  // The server names the file the way the team saves it (09/12/2026):
+  // "AM Shift (0600-1800) Plan load_2026-12-09.xlsx".
+  const m = /filename="([^"]+)"/.exec(r.headers.get('Content-Disposition') || '');
+  a.download = m ? m[1] : 'Plan Load_' + d + '.xlsx';
   a.click();
   URL.revokeObjectURL(a.href);
 };
