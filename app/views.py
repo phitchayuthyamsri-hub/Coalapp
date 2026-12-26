@@ -13,9 +13,19 @@ bp = Blueprint("views", __name__)
 # the next write pushed it straight back - so a dataset cleared on the server
 # reappeared from whichever tab still had it. The server is the record; a key
 # missing there is missing everywhere.
+#
+# The two big stores - GPS timing and weighbridge - are kept in MEMORY and never
+# written to localStorage (26/12/2026). Together they passed the browser's
+# ~5.24 million character limit about 12/12: setItem threw, the catch swallowed
+# it, and a browser that already held both kept its old GPS timing for good, so
+# the VT team's Daily page read "No GPS" for every truck from 13/12 on while a
+# browser without the old copy looked right. getItem / setItem / removeItem
+# answer for these keys from memory, so the tool itself does not change.
 _BRIDGE = """<script>
 (function(){
   var BASE='/api/kv';
+  var BIG={'actualGpsTiming_v1':1,'actualGpsWeigh_v1':1}, MEM={};
+  function big(o,k){ return o===window.localStorage && Object.prototype.hasOwnProperty.call(BIG,k); }
   try{
     var x=new XMLHttpRequest(); x.open('GET',BASE+'?_='+Date.now(),false); try{x.setRequestHeader('Cache-Control','no-store');}catch(e){} x.send();
     if(x.status===200){
@@ -33,17 +43,27 @@ _BRIDGE = """<script>
         for(i=0;i<kill.length;i++) window.localStorage.removeItem(kill[i]);
         if(kill.length) console.info('shared-store: cleared '+kill.length+' key(s) no longer on the server');
       }catch(e){}
-      Object.keys(d).forEach(function(k){ if(k.indexOf('coalRpt')===0) return; try{ window.localStorage.setItem(k,d[k]); }catch(e){} });
+      // The copies older pages left behind go first: they are what filled the store.
+      Object.keys(BIG).forEach(function(k){
+        try{ window.localStorage.removeItem(k); }catch(e){}
+        if(Object.prototype.hasOwnProperty.call(d,k)) MEM[k]=String(d[k]);
+      });
+      Object.keys(d).forEach(function(k){ if(k.indexOf('coalRpt')===0 || BIG[k]) return; try{ window.localStorage.setItem(k,d[k]); }catch(e){} });
     }
   }catch(e){ console.warn('shared-store pull failed', e); }
-  var _set=Storage.prototype.setItem, _rem=Storage.prototype.removeItem;
+  var _set=Storage.prototype.setItem, _rem=Storage.prototype.removeItem, _get=Storage.prototype.getItem;
+  Storage.prototype.getItem=function(k){
+    if(big(this,k)) return Object.prototype.hasOwnProperty.call(MEM,k) ? MEM[k] : null;
+    return _get.call(this,k);
+  };
   Storage.prototype.setItem=function(k,v){
-    _set.call(this,k,v);
+    if(big(this,k)) MEM[k]=String(v); else _set.call(this,k,v);
     if(this===window.localStorage && !window.__READONLY__){
       try{ fetch(BASE+'/'+encodeURIComponent(k),{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({value:String(v)})}); }catch(e){}
     }
   };
   Storage.prototype.removeItem=function(k){
+    if(big(this,k)) delete MEM[k];
     _rem.call(this,k);
     if(this===window.localStorage && !window.__READONLY__){ try{ fetch(BASE+'/'+encodeURIComponent(k),{method:'DELETE'}); }catch(e){} }
   };
